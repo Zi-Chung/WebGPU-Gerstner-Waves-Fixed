@@ -12,34 +12,105 @@ import seaColorUrl from "./images/sea-color.webp";
 import "./styles/styles.css";
 
 async function main(): Promise<void> {
+  const canvas: HTMLCanvasElement = document.querySelector("#gpuCanvas")!;
+  const errorEl = document.querySelector("#error") as HTMLElement;
+
   // Check WebGPU support
-  if (!("gpu" in navigator)) {
-    (document.querySelector("#gpuCanvas") as HTMLCanvasElement).style.display =
-      "none";
-    (document.querySelector("#error") as HTMLElement).style.display = "block";
+  if (!navigator.gpu) {
+    canvas.style.display = "none";
+    errorEl.style.display = "block";
+    return;
   }
 
   // Setup device
-  const adapter = await navigator.gpu?.requestAdapter();
+  const adapter = await navigator.gpu.requestAdapter();
   if (!adapter) {
-    throw "Could not retrieve a WebGPU adapter.";
+    canvas.style.display = "none";
+    errorEl.style.display = "block";
+    return;
   }
   const device = await adapter.requestDevice();
+  device.addEventListener("uncapturederror", (event) => {
+    console.error("WebGPU uncaptured error:", event.error);
+  });
 
   // Setup swapchain
-  const canvas: HTMLCanvasElement = document.querySelector("#gpuCanvas")!;
-  const context: GPUCanvasContext = canvas.getContext("webgpu")!;
-  const presentationFormat = context.getPreferredFormat(adapter);
-  context.configure({
-    device: device,
-    format: presentationFormat,
-  });
-  const sampleCount = 4;
+  const context = canvas.getContext("webgpu");
+  if (!context) {
+    canvas.style.display = "none";
+    errorEl.style.display = "block";
+    return;
+  }
+  const gpuContext = context;
+  const presentationFormat = navigator.gpu.getPreferredCanvasFormat();
+
+  let depthTexture: GPUTexture | undefined;
+
+  /** Match backing store to CSS size; only run from rAF to avoid racing the GPU queue. */
+  function syncCanvasSize(): void {
+    // client* can be 0 before layout (or in odd embed contexts) — fall back so we still configure.
+    const cssW = canvas.clientWidth || window.innerWidth || 640;
+    const cssH = canvas.clientHeight || window.innerHeight || 480;
+
+    const dpr = Math.min(window.devicePixelRatio || 1, 2);
+    const maxDim = device.limits.maxTextureDimension2D;
+    const targetWidth = Math.max(
+      1,
+      Math.min(Math.floor(cssW * dpr), maxDim)
+    );
+    const targetHeight = Math.max(
+      1,
+      Math.min(Math.floor(cssH * dpr), maxDim)
+    );
+
+    if (
+      canvas.width === targetWidth &&
+      canvas.height === targetHeight &&
+      depthTexture !== undefined
+    ) {
+      return;
+    }
+
+    canvas.width = targetWidth;
+    canvas.height = targetHeight;
+
+    gpuContext.configure({
+      device,
+      format: presentationFormat,
+      alphaMode: "opaque",
+      // Swapchain texture is a render target; some implementations also expect COPY_DST
+      // when certain copy/compositing paths are validated.
+      usage: GPUTextureUsage.RENDER_ATTACHMENT | GPUTextureUsage.COPY_DST,
+    });
+
+    depthTexture?.destroy();
+
+    depthTexture = device.createTexture({
+      size: {
+        width: canvas.width,
+        height: canvas.height,
+        depthOrArrayLayers: 1,
+      },
+      dimension: "2d",
+      format: "depth32float",
+      usage: GPUTextureUsage.RENDER_ATTACHMENT,
+    });
+  }
 
   // Create shader module
   const shaderModule = device.createShaderModule({
     code: shaderSource,
   });
+  {
+    const info = await shaderModule.getCompilationInfo();
+    for (const m of info.messages) {
+      if (m.type === "error" || m.type === "warning") {
+        console.warn(
+          `WGSL ${m.type} L${m.lineNum}:${m.linePos} — ${m.message}`
+        );
+      }
+    }
+  }
 
   // Generate geometry data
   const plane = new Plane(12, 12, 100, 100);
@@ -93,15 +164,15 @@ async function main(): Promise<void> {
     0,
   ]);
 
-  // Create uniform buffer
+  // Create uniform buffer (WGSL uniform layout: pad after vec3 camera to 16-byte struct size)
   const uniformBuffer = device.createBuffer({
-    size: (4 + 16 + 16 + 3) * Float32Array.BYTES_PER_ELEMENT, // elapsedTime + modelMatrix + viewProjectionMatrix + viewPosition
+    size: 160,
     usage: GPUBufferUsage.UNIFORM | GPUBufferUsage.COPY_DST,
   });
 
-  // Create Gerstner Waves parameters buffer
+  // Create Gerstner Waves parameters buffer (waves + amplitudeSum + trailing padding for WGSL layout)
   const wavesParametersBuffer = device.createBuffer({
-    size: 32 * 5 + 4, // Wave parameters stride * number of waves + sum of amplitudes
+    size: 176,
     usage: GPUBufferUsage.UNIFORM | GPUBufferUsage.COPY_DST,
   });
 
@@ -111,12 +182,12 @@ async function main(): Promise<void> {
       {
         binding: 0,
         visibility: GPUShaderStage.VERTEX | GPUShaderStage.FRAGMENT,
-        buffer: { type: "uniform" },
+        buffer: { type: "uniform", minBindingSize: 160 },
       },
       {
         binding: 1,
         visibility: GPUShaderStage.VERTEX | GPUShaderStage.FRAGMENT,
-        buffer: { type: "uniform" },
+        buffer: { type: "uniform", minBindingSize: 176 },
       },
     ],
   });
@@ -138,11 +209,13 @@ async function main(): Promise<void> {
     ],
   });
 
-  // Load sea color image and copy it to the GPUTexture
+  // Load sea color image and copy it to the GPUTexture (fixed RGBA — avoids BGRA swapchain + copy quirks)
+  const seaColorTextureFormat: GPUTextureFormat = "rgba8unorm";
   const seaColor = await loadImage(seaColorUrl);
   const seaColorGPUTexture = device.createTexture({
     size: [seaColor.width, seaColor.height],
-    format: presentationFormat,
+    format: seaColorTextureFormat,
+    // copyExternalImageToTexture: COPY_DST. Dawn may also require RENDER_ATTACHMENT on the destination.
     usage:
       GPUTextureUsage.TEXTURE_BINDING |
       GPUTextureUsage.COPY_DST |
@@ -209,34 +282,13 @@ async function main(): Promise<void> {
       depthWriteEnabled: true,
       depthCompare: "less",
     },
-    multisample: { count: sampleCount },
   };
   const renderPipeline = device.createRenderPipeline(renderPipelineDescriptor);
 
-  // Create attachment for multisampling support
-  const texture = device.createTexture({
-    size: {
-      width: canvas.width,
-      height: canvas.height,
-    },
-    sampleCount: sampleCount,
-    format: presentationFormat,
-    usage: GPUTextureUsage.RENDER_ATTACHMENT,
-  });
-  const textureView = texture.createView();
-
-  // Create depth texture
-  const depthTexture = device.createTexture({
-    size: {
-      width: canvas.width,
-      height: canvas.height,
-      depthOrArrayLayers: 1,
-    },
-    sampleCount: sampleCount,
-    dimension: "2d",
-    format: "depth32float",
-    usage: GPUTextureUsage.RENDER_ATTACHMENT,
-  });
+  syncCanvasSize();
+  // One frame for layout so clientWidth/Height match CSS 100% (avoids perpetual skip-draw).
+  await new Promise<void>((resolve) => requestAnimationFrame(() => resolve()));
+  syncCanvasSize();
 
   const controls = new Controls(canvas, 50, -25);
   controls.register();
@@ -245,6 +297,13 @@ async function main(): Promise<void> {
   let elapsedTime = 0;
 
   requestAnimationFrame(function draw(timestamp: number) {
+    try {
+      syncCanvasSize();
+      if (!depthTexture || canvas.width === 0 || canvas.height === 0) {
+        requestAnimationFrame(draw);
+        return;
+      }
+
     // MVP
     const viewMatrix = createOrbitViewMatrix(
       15,
@@ -272,23 +331,17 @@ async function main(): Promise<void> {
     const renderPassDescriptor: GPURenderPassDescriptor = {
       colorAttachments: [
         {
-          view: textureView,
-          resolveTarget: context.getCurrentTexture().createView(),
-          loadValue: {
-            r: 0.3,
-            g: 0.3,
-            b: 0.3,
-            a: 1.0,
-          },
+          view: gpuContext.getCurrentTexture().createView(),
+          clearValue: { r: 0.3, g: 0.3, b: 0.3, a: 1.0 },
+          loadOp: "clear",
           storeOp: "store",
         },
       ],
       depthStencilAttachment: {
         view: depthTexture.createView(),
-        depthLoadValue: 1.0,
+        depthClearValue: 1.0,
+        depthLoadOp: "clear",
         depthStoreOp: "discard",
-        stencilLoadValue: 0,
-        stencilStoreOp: "store",
       },
     };
 
@@ -311,7 +364,12 @@ async function main(): Promise<void> {
     device.queue.writeBuffer(
       uniformBuffer,
       16 + 16 * 2 * Float32Array.BYTES_PER_ELEMENT,
-      viewPosition as Float32Array
+      new Float32Array([
+        viewPosition[0],
+        viewPosition[1],
+        viewPosition[2],
+        0,
+      ])
     );
 
     const waves = [
@@ -378,13 +436,24 @@ async function main(): Promise<void> {
     passEncoder.setBindGroup(0, uniformBindGroup);
     passEncoder.setBindGroup(1, texturesBindGroup);
     passEncoder.drawIndexed(indexData.length);
-    passEncoder.endPass();
+    passEncoder.end();
     device!.queue.submit([commandEncoder.finish()]);
 
     elapsedTime = (Date.now() - startTime) / 1000;
+    } catch (err) {
+      console.error("Frame error:", err);
+    }
 
     requestAnimationFrame(draw);
   });
 }
 
-window.addEventListener("load", main);
+window.addEventListener("load", () => {
+  main().catch((err) => {
+    console.error(err);
+    const canvas = document.querySelector("#gpuCanvas") as HTMLCanvasElement;
+    const errorEl = document.querySelector("#error") as HTMLElement;
+    canvas.style.display = "none";
+    errorEl.style.display = "block";
+  });
+});
